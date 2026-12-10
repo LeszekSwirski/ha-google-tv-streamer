@@ -261,3 +261,10 @@ class GoogleTVStreamerADB:
 
         self._run(f"am start -n {shlex.quote(TVOVERLAY_SETUP_ACTIVITY)}")
         self._run("input keyevent KEYCODE_BACK")
+
+    def close(self) -> None:
+        """Close the underlying transport if one is attached."""
+
+        transport = getattr(self, "_transport", None)
+        if transport is not None:
+            transport.close()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 DOMAIN = "google_tv_streamer"
+ADB_KEY_FILENAME = "google_tv_streamer_adbkey"
 DEFAULT_PORT = 5555
 DEFAULT_OVERLAY_PORT = 5001
 OVERLAY_RECOVER_DELAY = 3.0

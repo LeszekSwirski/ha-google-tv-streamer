@@ -3,19 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
+from homeassistant.core import Event, HomeAssistant, ServiceCall
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.storage import STORAGE_DIR
 import voluptuous as vol
 
 from .const import (
+    ADB_KEY_FILENAME,
     APP_PACKAGES,
     CONF_HOST,
     CONF_OVERLAY_PORT,
     CONF_PORT,
     DEFAULT_OVERLAY_PORT,
+    DEFAULT_PORT,
     DOMAIN,
     KEY_COMMANDS,
     OVERLAY_RECOVER_DELAY,
@@ -23,7 +28,7 @@ from .const import (
 )
 from .coordinator import GoogleTVStreamerDataUpdateCoordinator
 from .overlay import TvOverlayClient
-from .transport import connect_streamer
+from .transport import ADB_CONNECTION_EXCEPTIONS, connect_streamer, prepare_adb_keypath
 
 PLATFORM_TYPES = [Platform(platform) for platform in PLATFORMS]
 
@@ -71,22 +76,54 @@ SET_OVERLAY_SCHEMA = vol.Schema(
 )
 
 
+def _close_adb(adb: Any) -> None:
+    """Close an ADB client or its underlying transport."""
+    close = getattr(adb, "close", None)
+    if callable(close):
+        close()
+        return
+    transport = getattr(adb, "_transport", None)
+    if transport is not None:
+        transport.close()
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Google TV Streamer from a config entry."""
-    adb = await hass.async_add_executor_job(
-        connect_streamer,
-        entry.data[CONF_HOST],
-        entry.data.get(CONF_PORT),
-    )
+    host = entry.data[CONF_HOST]
+    port = entry.data.get(CONF_PORT, DEFAULT_PORT)
+    storage_keypath = hass.config.path(STORAGE_DIR, ADB_KEY_FILENAME)
+
+    def _connect() -> Any:
+        keypath = prepare_adb_keypath(storage_keypath)
+        return connect_streamer(host, port, keypath=keypath)
+
+    try:
+        adb = await hass.async_add_executor_job(_connect)
+    except ADB_CONNECTION_EXCEPTIONS as err:
+        raise ConfigEntryNotReady(
+            f"Unable to connect to Google TV Streamer at {host}:{port}: {err}"
+        ) from err
+
     coordinator = GoogleTVStreamerDataUpdateCoordinator(hass, adb, entry)
-    await coordinator.async_config_entry_first_refresh()
+    try:
+        await coordinator.async_config_entry_first_refresh()
+    except Exception:
+        await hass.async_add_executor_job(_close_adb, adb)
+        raise
+
+    async def _async_close_on_stop(_event: Event) -> None:
+        await hass.async_add_executor_job(_close_adb, adb)
+
+    entry.async_on_unload(
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_close_on_stop)
+    )
 
     async def _recover_overlay() -> None:
         await hass.async_add_executor_job(adb.restart_overlay_app)
         await asyncio.sleep(OVERLAY_RECOVER_DELAY)
 
     overlay = TvOverlayClient(
-        entry.data[CONF_HOST],
+        host,
         entry.data.get(CONF_OVERLAY_PORT, DEFAULT_OVERLAY_PORT),
         recover=_recover_overlay,
     )
@@ -170,6 +207,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         overlay = entry_data.get("overlay")
         if overlay is not None:
             await overlay.close()
+        adb = entry_data.get("adb")
+        if adb is not None:
+            await hass.async_add_executor_job(_close_adb, adb)
         if not hass.data[DOMAIN]:
             hass.services.async_remove(DOMAIN, "launch_app")
             hass.services.async_remove(DOMAIN, "send_key")

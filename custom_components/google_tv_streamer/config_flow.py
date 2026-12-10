@@ -9,9 +9,10 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PORT
 from homeassistant.data_entry_flow import FlowResult
+from homeassistant.helpers.storage import STORAGE_DIR
 
-from .const import DEFAULT_PORT, DOMAIN
-from .transport import connect_streamer
+from .const import ADB_KEY_FILENAME, DEFAULT_PORT, DOMAIN
+from .transport import connect_streamer, prepare_adb_keypath
 
 
 class GoogleTVStreamerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -28,8 +29,21 @@ class GoogleTVStreamerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             port = user_input.get(CONF_PORT, DEFAULT_PORT)
             await self.async_set_unique_id(str(host).lower())
             self._abort_if_unique_id_configured(updates={CONF_HOST: host, CONF_PORT: port})
+            storage_keypath = self.hass.config.path(STORAGE_DIR, ADB_KEY_FILENAME)
+
+            def _validate_connection() -> None:
+                keypath = prepare_adb_keypath(storage_keypath)
+                adb = connect_streamer(host, port, keypath=keypath)
+                close = getattr(adb, "close", None)
+                if callable(close):
+                    close()
+                else:
+                    transport = getattr(adb, "_transport", None)
+                    if transport is not None:
+                        transport.close()
+
             try:
-                await self.hass.async_add_executor_job(connect_streamer, host, port)
+                await self.hass.async_add_executor_job(_validate_connection)
             except Exception:
                 errors["base"] = "cannot_connect"
             else:
